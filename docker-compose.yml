@@ -1,7 +1,6 @@
 services:
   bot:
     build: .
-    container_name: bothuchi-bot
     restart: unless-stopped
     env_file:
       - .env
