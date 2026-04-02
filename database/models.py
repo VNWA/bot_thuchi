@@ -1,6 +1,6 @@
 import psycopg2
 from psycopg2.extras import RealDictCursor
-from datetime import datetime
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
 import os
 
@@ -127,8 +127,248 @@ def init_db():
     cur.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS chiet_khau_vao DOUBLE PRECISION")
     cur.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS chiet_khau_ra DOUBLE PRECISION")
 
+    # Index để phiên nhiều giao dịch vẫn nhanh
+    cur.execute('CREATE INDEX IF NOT EXISTS idx_transactions_session_created ON "transactions" ("session_id", "created_at")')
+    cur.execute('CREATE INDEX IF NOT EXISTS idx_sessions_close_at ON "sessions" ("close_at") WHERE "close_at" IS NOT NULL')
+
     conn.commit()
     conn.close()
+
+
+def purge_closed_sessions_older_than_days(days: int = 3):
+    """
+    Xóa transactions rồi sessions đã đóng lâu hơn `days` ngày.
+    Trả về (số_session_xóa, số_transaction_xóa).
+    """
+    conn = get_conn()
+    cur = conn.cursor()
+    cutoff = datetime.now() - timedelta(days=days)
+    cur.execute(
+        '''
+        DELETE FROM "transactions"
+        WHERE "session_id" IN (
+            SELECT id FROM "sessions"
+            WHERE "close_at" IS NOT NULL AND "close_at" < %s
+        )
+        ''',
+        (cutoff,),
+    )
+    n_tx = cur.rowcount
+    cur.execute(
+        '''
+        DELETE FROM "sessions"
+        WHERE "close_at" IS NOT NULL AND "close_at" < %s
+        ''',
+        (cutoff,),
+    )
+    n_sess = cur.rowcount
+    conn.commit()
+    conn.close()
+    return n_sess, n_tx
+
+
+def fetch_usernames_by_ids(user_ids):
+    """Một query cho nhiều user_id → {id: username}."""
+    ids = []
+    for i in user_ids:
+        if i is None:
+            continue
+        try:
+            ids.append(int(i))
+        except (TypeError, ValueError):
+            continue
+    ids = list(set(ids))
+    if not ids:
+        return {}
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute('SELECT id, username FROM "users" WHERE id = ANY(%s)', (ids,))
+        rows = cur.fetchall()
+        return {int(r["id"]): (r.get("username") or "Unknown") for r in rows}
+    finally:
+        conn.close()
+
+
+def compute_session_totals(session_id):
+    """
+    Tính tổng phiên trên PostgreSQL (một round-trip, không đọc toàn bộ bảng vào Python).
+    Cập nhật tong_vao, tong_ra, doanh_thu; trả về dict giống logic Session.calc cũ hoặc None nếu không có phiên.
+    """
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            WITH s AS (
+                SELECT id, chiet_khau_vao, chiet_khau_ra, chiet_khau, ti_gia
+                FROM "sessions"
+                WHERE id = %s
+            )
+            SELECT
+                s.id,
+                s.chiet_khau_vao,
+                s.chiet_khau_ra,
+                s.chiet_khau,
+                s.ti_gia,
+                COALESCE(a.tong_vao, 0)::double precision AS tong_vao,
+                COALESCE(a.tong_ra, 0)::double precision AS tong_ra,
+                COALESCE(a.usdt_vao, 0)::double precision AS usdt_vao,
+                COALESCE(a.usdt_ra, 0)::double precision AS usdt_ra,
+                COALESCE(a.real_tong_vao, 0)::double precision AS real_tong_vao,
+                COALESCE(a.tong_ra_sau_ckr, 0)::double precision AS tong_ra_sau_ckr,
+                COALESCE(a.tong_vao_usdt_vnd, 0)::double precision AS tong_vao_usdt_vnd,
+                COALESCE(a.tong_ra_usdt_vnd, 0)::double precision AS tong_ra_usdt_vnd
+            FROM s
+            LEFT JOIN (
+                SELECT
+                    t.session_id,
+                    SUM(CASE WHEN t.type = 'income' AND t.currency = 'vnd' THEN t.amount ELSE 0 END) AS tong_vao,
+                    SUM(CASE WHEN t.type = 'expense' AND t.currency = 'vnd' THEN t.amount ELSE 0 END) AS tong_ra,
+                    SUM(CASE WHEN t.type = 'income' AND t.currency = 'usdt' THEN t.amount ELSE 0 END) AS usdt_vao,
+                    SUM(CASE WHEN t.type = 'expense' AND t.currency = 'usdt' THEN t.amount ELSE 0 END) AS usdt_ra,
+                    SUM(
+                        CASE WHEN t.type = 'income' AND t.currency = 'vnd' THEN
+                            t.amount * (100.0 - COALESCE(t.chiet_khau_vao, s.chiet_khau_vao, s.chiet_khau, 0)) / 100.0
+                        ELSE 0 END
+                    ) AS real_tong_vao,
+                    SUM(
+                        CASE WHEN t.type = 'expense' AND t.currency = 'vnd' THEN
+                            t.amount * (100.0 + COALESCE(t.chiet_khau_ra, s.chiet_khau_ra, 0)) / 100.0
+                        ELSE 0 END
+                    ) AS tong_ra_sau_ckr,
+                    SUM(
+                        CASE WHEN t.type = 'income' AND t.currency = 'vnd' THEN
+                            (t.amount * (100.0 - COALESCE(t.chiet_khau_vao, s.chiet_khau_vao, s.chiet_khau, 0)) / 100.0)
+                            / GREATEST(
+                                COALESCE(NULLIF(t.ti_gia, 0), NULLIF(s.ti_gia, 0), 1)::double precision,
+                                1
+                            )
+                        ELSE 0 END
+                    ) AS tong_vao_usdt_vnd,
+                    SUM(
+                        CASE WHEN t.type = 'expense' AND t.currency = 'vnd' THEN
+                            (t.amount * (100.0 + COALESCE(t.chiet_khau_ra, s.chiet_khau_ra, 0)) / 100.0)
+                            / GREATEST(
+                                COALESCE(NULLIF(t.ti_gia, 0), NULLIF(s.ti_gia, 0), 1)::double precision,
+                                1
+                            )
+                        ELSE 0 END
+                    ) AS tong_ra_usdt_vnd
+                FROM "transactions" t
+                INNER JOIN s ON s.id = t.session_id
+                GROUP BY t.session_id
+            ) a ON a.session_id = s.id
+            """,
+            (session_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            return None
+
+        tong_vao = float(row["tong_vao"])
+        tong_ra = float(row["tong_ra"])
+        usdt_vao = float(row["usdt_vao"])
+        usdt_ra = float(row["usdt_ra"])
+        real_tong_vao = float(row["real_tong_vao"])
+        tong_ra_sau_ckr = float(row["tong_ra_sau_ckr"])
+        tong_vao_usdt_vnd = float(row["tong_vao_usdt_vnd"])
+        tong_ra_usdt_vnd = float(row["tong_ra_usdt_vnd"])
+
+        doanh_thu_usdt = tong_vao_usdt_vnd - tong_ra_usdt_vnd
+        u_da_thanh_toan = usdt_ra
+        con_lai_u = doanh_thu_usdt - u_da_thanh_toan + usdt_vao
+        doanh_thu_vnd_chua_ti_gia = real_tong_vao - tong_ra_sau_ckr
+
+        ti_raw = row["ti_gia"]
+        session_ti_gia = float(ti_raw) if ti_raw not in (None, 0) else 1.0
+        if session_ti_gia == 0:
+            session_ti_gia = 1.0
+        doanh_thu_vnd = doanh_thu_usdt * session_ti_gia
+
+        ckv_src = row.get("chiet_khau_vao")
+        if ckv_src is None:
+            ckv_src = row.get("chiet_khau")
+        ckv = float(ckv_src or 0)
+        ckr = float(row.get("chiet_khau_ra") or 0)
+
+        cur.execute(
+            """
+            UPDATE "sessions"
+            SET "tong_vao" = %s, "tong_ra" = %s, "doanh_thu" = %s
+            WHERE id = %s
+            """,
+            (tong_vao, tong_ra, doanh_thu_usdt, session_id),
+        )
+        conn.commit()
+
+        return {
+            "tong_vao": tong_vao,
+            "tong_ra": tong_ra,
+            "usdt_vao": usdt_vao,
+            "usdt_ra": usdt_ra,
+            "tong_vao_usdt_vnd": tong_vao_usdt_vnd,
+            "tong_ra_usdt_vnd": tong_ra_usdt_vnd,
+            "tong_vao_usdt": tong_vao_usdt_vnd,
+            "tong_ra_usdt": tong_ra_usdt_vnd,
+            "doanh_thu_usdt": doanh_thu_usdt,
+            "doanh_thu_vnd": doanh_thu_vnd,
+            "doanh_thu_vnd_chua_ti_gia": doanh_thu_vnd_chua_ti_gia,
+            "real_tong_vao": real_tong_vao,
+            "u_da_thanh_toan": u_da_thanh_toan,
+            "con_lai_u": con_lai_u,
+            "chiet_khau_vao": ckv,
+            "chiet_khau_ra": ckr,
+            "ti_gia": session_ti_gia,
+        }
+    finally:
+        conn.close()
+
+
+def load_transactions_for_display(session_id, max_lines=None):
+    """
+    Tải giao dịch để hiển thị. Nếu max_lines > 0 và tổng số dòng > max_lines, chỉ đọc N dòng mới nhất.
+    Tránh COUNT khi phiên có ≤ max_lines giao dịch (chỉ 1 query).
+    Trả về (list[dict], hidden_count).
+    """
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        if max_lines is None or max_lines <= 0:
+            cur.execute(
+                """
+                SELECT * FROM "transactions"
+                WHERE "session_id" = %s
+                ORDER BY "created_at" ASC, "id" ASC
+                """,
+                (session_id,),
+            )
+            return [dict(r) for r in cur.fetchall()], 0
+
+        cur.execute(
+            """
+            SELECT * FROM "transactions"
+            WHERE "session_id" = %s
+            ORDER BY "created_at" DESC, "id" DESC
+            LIMIT %s
+            """,
+            (session_id, max_lines),
+        )
+        chunk = [dict(r) for r in cur.fetchall()]
+        if len(chunk) < max_lines:
+            chunk.reverse()
+            return chunk, 0
+
+        cur.execute(
+            'SELECT COUNT(*)::int AS c FROM "transactions" WHERE "session_id" = %s',
+            (session_id,),
+        )
+        total = cur.fetchone()["c"]
+        chunk.reverse()
+        hidden = max(0, total - max_lines)
+        return chunk, hidden
+    finally:
+        conn.close()
 
 
 # =========================

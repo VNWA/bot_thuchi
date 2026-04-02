@@ -3,7 +3,7 @@ from telegram.ext import ContextTypes
 from database.models import DB
 from utils import auth_required
 from datetime import datetime
-from handlers.session import Session
+from handlers.session import Session, TX_DISPLAY_AFTER_TRADE
 
 
 class Transaction:
@@ -102,7 +102,13 @@ class Transaction:
         ckr_str = format_chiet_khau(ckr)
 
         # Get formatted transactions list
-        transactions_list, _, _ = Session._format_transactions_list(session["id"], ckv, ckr, totals.get("ti_gia", 1))
+        transactions_list, _, _ = Session._format_transactions_list(
+            session["id"],
+            ckv,
+            ckr,
+            totals.get("ti_gia", 1),
+            max_lines=TX_DISPLAY_AFTER_TRADE,
+        )
 
         symbol = "📈" if sign == "+" else "📉"
 

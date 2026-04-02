@@ -1,13 +1,21 @@
+import asyncio
+
 from telegram import Update
 from telegram.ext import ContextTypes
-from database.models import DB
+from database.models import DB, fetch_usernames_by_ids, compute_session_totals, load_transactions_for_display
 from utils import auth_required, is_super_admin
 from datetime import datetime
 from dotenv import load_dotenv
 import os
 load_dotenv()
 
-MESSAGE_START = os.getenv("MESSAGE_START")  
+MESSAGE_START = os.getenv("MESSAGE_START")
+
+# Giới hạn dòng giao dịch hiển thị (tránh tin nhắn/Telegram quá dài và N+1 query).
+TX_DISPLAY_AFTER_TRADE = int(os.getenv("TX_DISPLAY_AFTER_TRADE", "55"))
+TX_DISPLAY_DATA = int(os.getenv("TX_DISPLAY_DATA", "120"))
+TX_DISPLAY_CLOSE = int(os.getenv("TX_DISPLAY_CLOSE", "280"))
+
 
 class Session:
     @staticmethod
@@ -73,93 +81,8 @@ class Session:
     # ================= Tính toán doanh thu =================
     @staticmethod
     async def calc(session_id):
-        session = DB.table('sessions').where('id', session_id).first()
-        if not session:
-            return None
-
-        transactions = DB.table('transactions').where('session_id', session_id).get()
-        tong_vao = sum(
-            t['amount'] for t in transactions
-            if t['type'] == 'income' and t.get('currency', 'vnd') == 'vnd'
-        )
-        tong_ra = sum(
-            t['amount'] for t in transactions
-            if t['type'] == 'expense' and t.get('currency', 'vnd') == 'vnd'
-        )
-        usdt_vao = sum(
-            t['amount'] for t in transactions
-            if t['type'] == 'income' and t.get('currency', 'vnd') == 'usdt'
-        )
-        usdt_ra = sum(
-            t['amount'] for t in transactions
-            if t['type'] == 'expense' and t.get('currency', 'vnd') == 'usdt'
-        )
-
-        ckv = session.get('chiet_khau_vao', session.get('chiet_khau', 0))
-        ckr = session.get('chiet_khau_ra', 0)
-        session_ti_gia = session.get('ti_gia', 1) or 1
-
-        # Chỉ VND (+/-) quy đổi vào doanh thu. u+/u- tách riêng, không cộng trừ vào dòng doanh thu.
-        real_tong_vao = 0
-        tong_ra_sau_ckr = 0
-        tong_vao_usdt_vnd = 0.0
-        tong_ra_usdt_vnd = 0.0
-        for t in transactions:
-            if t.get('currency', 'vnd') != 'vnd':
-                continue
-            rate = t.get('ti_gia') or session_ti_gia or 1
-            if t['type'] == 'income':
-                ckv_tx = t.get('chiet_khau_vao')
-                if ckv_tx is None:
-                    ckv_tx = ckv
-                net_amount = t['amount'] * (100 - ckv_tx) / 100
-                real_tong_vao += net_amount
-                tong_vao_usdt_vnd += net_amount / rate
-            else:
-                ckr_tx = t.get('chiet_khau_ra')
-                if ckr_tx is None:
-                    ckr_tx = ckr
-                gross_amount = t['amount'] * (100 + ckr_tx) / 100
-                tong_ra_sau_ckr += gross_amount
-                tong_ra_usdt_vnd += gross_amount / rate
-
-        # Doanh thu (chỉ từ VND)
-        doanh_thu_usdt = tong_vao_usdt_vnd - tong_ra_usdt_vnd
-        u_da_thanh_toan = usdt_ra
-        # Còn lại = doanh thu (VND) − u- + u+
-        con_lai_u = doanh_thu_usdt - u_da_thanh_toan + usdt_vao
-        
-        # Doanh thu VND chưa tính tỉ giá = tổng vào sau chiết khấu - tổng ra
-        doanh_thu_vnd_chua_ti_gia = real_tong_vao - tong_ra_sau_ckr
-        
-        # Doanh thu VND (từ USDT * tỉ giá)
-        doanh_thu_vnd = doanh_thu_usdt * session_ti_gia
-
-        DB.table('sessions').where('id', session_id).update({
-            'tong_vao': tong_vao,
-            'tong_ra': tong_ra,
-            'doanh_thu': doanh_thu_usdt
-        })
-
-        return {
-            'tong_vao': tong_vao,
-            'tong_ra': tong_ra,
-            'usdt_vao': usdt_vao,
-            'usdt_ra': usdt_ra,
-            'tong_vao_usdt_vnd': tong_vao_usdt_vnd,
-            'tong_ra_usdt_vnd': tong_ra_usdt_vnd,
-            'tong_vao_usdt': tong_vao_usdt_vnd,
-            'tong_ra_usdt': tong_ra_usdt_vnd,
-            'doanh_thu_usdt': doanh_thu_usdt,
-            'doanh_thu_vnd': doanh_thu_vnd,
-            'doanh_thu_vnd_chua_ti_gia': doanh_thu_vnd_chua_ti_gia,
-            'real_tong_vao': real_tong_vao,
-            'u_da_thanh_toan': u_da_thanh_toan,
-            'con_lai_u': con_lai_u,
-            'chiet_khau_vao': ckv,
-            'chiet_khau_ra': ckr,
-            'ti_gia': session_ti_gia
-        }
+        # Chạy SQL aggregate trên worker thread — không block event loop, không nạp toàn bộ transactions.
+        return await asyncio.to_thread(compute_session_totals, session_id)
 
     @staticmethod
     def format_revenue_block(totals):
@@ -224,15 +147,25 @@ class Session:
         tv_u = totals.get("tong_vao_usdt_vnd", totals.get("tong_vao_usdt", 0)) if totals else 0
         tr_u = totals.get("tong_ra_usdt_vnd", totals.get("tong_ra_usdt", 0)) if totals else 0
 
-        ti_gia = session.get('ti_gia', 1)
+        ti_gia = (totals or {}).get("ti_gia") or session.get("ti_gia", 1) or 1
         if ti_gia == 0:
             ti_gia = 1
-        
+        display_ti_gia = session.get("ti_gia", ti_gia)
+        if display_ti_gia in (None, 0):
+            display_ti_gia = ti_gia
+
         ckv = session.get('chiet_khau_vao', session.get('chiet_khau', 0))
         ckr = session.get('chiet_khau_ra', 0)
-        
-        # Get transactions list
-        transactions_list, _, _ = self._format_transactions_list(session['id'], ckv, ckr, ti_gia)
+        if totals:
+            ckv = totals.get("chiet_khau_vao", ckv)
+            ckr = totals.get("chiet_khau_ra", ckr)
+
+        transactions_list, _, _ = self._format_transactions_list(
+            session['id'], ckv, ckr, ti_gia, max_lines=TX_DISPLAY_CLOSE
+        )
+
+        tw = totals["tong_vao"] if totals else session["tong_vao"]
+        tr = totals["tong_ra"] if totals else session["tong_ra"]
 
         info_message = (
             f"✅ Phiên đã được đóng thành công!\n\n"
@@ -243,9 +176,9 @@ class Session:
             f"🕒 Thời gian đóng: {close_time.strftime('%Y-%m-%d %H:%M:%S')}\n"
             f"⏱ Thời gian chạy: {hours} giờ {minutes} phút\n\n"
             f"{transactions_list}\n\n"
-            f"💱 Tỉ giá hiện tại: {session['ti_gia']:,} VND/USDT | CKV: {self._format_chiet_khau(ckv)} | CKR: {self._format_chiet_khau(ckr)}\n"
-            f"💰 Tổng vào VND → U: {self._format_vnd(session['tong_vao'])} ({tv_u:,.2f} U)\n"
-            f"💸 Tổng chi (VND): {self._format_vnd(session['tong_ra'])}\n"
+            f"💱 Tỉ giá hiện tại: {display_ti_gia:,} VND/USDT | CKV: {self._format_chiet_khau(ckv)} | CKR: {self._format_chiet_khau(ckr)}\n"
+            f"💰 Tổng vào VND → U: {self._format_vnd(tw)} ({tv_u:,.2f} U)\n"
+            f"💸 Tổng chi (VND): {self._format_vnd(tr)}\n"
             f"{self.format_revenue_block(totals)}"
         )
         await update.message.reply_text(info_message)
@@ -258,7 +191,7 @@ class Session:
         if not db_user:
             return await update.message.reply_text("⚠️ Bạn chưa được đăng ký trong hệ thống.")
 
-        session = DB.table("sessions").where("chat_id", chat_id).where("user_id", db_user["id"]).where_null("close_at").first()
+        session = DB.table("sessions").where("chat_id", chat_id).where_null("close_at").first()
         if not session:
             return await update.message.reply_text("⚠️ Không tìm thấy phiên đang mở.")
 
@@ -316,6 +249,11 @@ class Session:
         if totals:
             tong_vao_usdt = totals.get("tong_vao_usdt_vnd", totals.get("tong_vao_usdt", 0))
             tong_ra_usdt = totals.get("tong_ra_usdt_vnd", totals.get("tong_ra_usdt", 0))
+            ti_gia = totals.get("ti_gia") or ti_gia
+            if ti_gia == 0:
+                ti_gia = 1
+            ckv = totals.get("chiet_khau_vao", ckv)
+            ckr = totals.get("chiet_khau_ra", ckr)
         else:
             real_tong_vao = session['tong_vao'] * (100 - ckv) / 100
             tong_vao_usdt = real_tong_vao / ti_gia if ti_gia != 0 else 0
@@ -330,7 +268,12 @@ class Session:
                 "con_lai_u": dt_fallback,
             }
 
-        transactions_list, _, _ = self._format_transactions_list(session['id'], ckv, ckr, ti_gia)
+        transactions_list, _, _ = self._format_transactions_list(
+            session['id'], ckv, ckr, ti_gia, max_lines=TX_DISPLAY_DATA
+        )
+
+        tw = totals.get("tong_vao", session["tong_vao"]) if totals else session["tong_vao"]
+        tr = totals.get("tong_ra", session["tong_ra"]) if totals else session["tong_ra"]
 
         return (
             f"📊 Thông tin phiên hiện tại\n"
@@ -339,8 +282,8 @@ class Session:
             f"🕒 Thời gian tạo: {session.get('created_at', '—')}\n\n"
             f"{transactions_list}\n\n"
             f"💱 Tỉ giá hiện tại: {ti_gia:,} VND/USDT | CKV: {self._format_chiet_khau(ckv)} | CKR: {self._format_chiet_khau(ckr)}\n"
-            f"💰 Tổng vào VND → U: {self._format_vnd(session['tong_vao'])} ({tong_vao_usdt:,.2f} U)\n"
-            f"💸 Tổng chi (VND): {self._format_vnd(session['tong_ra'])}\n"
+            f"💰 Tổng vào VND → U: {self._format_vnd(tw)} ({tong_vao_usdt:,.2f} U)\n"
+            f"💸 Tổng chi (VND): {self._format_vnd(tr)}\n"
             f"{self.format_revenue_block(totals)}"
         )
 
@@ -360,21 +303,31 @@ class Session:
 
     # ================= Hàm format danh sách giao dịch =================
     @staticmethod
-    def _format_transactions_list(session_id, ckv, ckr, default_ti_gia):
-        """Format danh sách giao dịch theo thứ tự thời gian (không chia nạp/rút)"""
-        transactions = DB.table("transactions").where("session_id", session_id).order_by("created_at", "ASC").get()
-        
+    def _format_transactions_list(session_id, ckv, ckr, default_ti_gia, max_lines=None):
+        """Format danh sách giao dịch theo thứ tự thời gian (không chia nạp/rút).
+
+        max_lines: nếu set và số giao dịch vượt quá, chỉ đọc + hiển thị N dòng mới nhất (không tải cả phiên vào RAM).
+        """
+        if max_lines is not None and max_lines <= 0:
+            max_lines = None
+
+        transactions, hidden = load_transactions_for_display(session_id, max_lines)
+
         if not transactions:
             return "", 0, 0
-        
+
+        hidden_prefix = ""
+        if hidden > 0:
+            hidden_prefix = f"… Ẩn {hidden} giao dịch đầu phiên (gõ data / close để xem nhiều hơn tùy cấu hình).\n"
+
+        user_map = fetch_usernames_by_ids(t["user_id"] for t in transactions)
+
         transaction_lines = []
         income_count = 0
         expense_count = 0
-        
+
         for trans in transactions:
-            # Get username
-            user = DB.table("users").where("id", trans["user_id"]).first()
-            username = user.get("username", "Unknown") if user else "Unknown"
+            username = user_map.get(trans["user_id"], "Unknown")
             
             # Parse time
             created_at = trans.get("created_at")
@@ -421,6 +374,6 @@ class Session:
                     transaction_lines.append(f"{time_str}  -({amount_str} + {ckr_str}) = {gross_amount_str} VND @{username}")
                 expense_count += 1
         
-        # Return all transactions in chronological order
-        result = "\n".join(transaction_lines) if transaction_lines else ""
+        body = "\n".join(transaction_lines) if transaction_lines else ""
+        result = (hidden_prefix + body) if body else hidden_prefix.rstrip("\n")
         return result, income_count, expense_count

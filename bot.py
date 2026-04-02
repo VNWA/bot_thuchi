@@ -1,14 +1,21 @@
+import asyncio
+import logging
 import os
 import re
 from dotenv import load_dotenv
 from telegram.ext import ApplicationBuilder, CommandHandler, MessageHandler, filters
-from database.models import init_db,DB
+from database.models import init_db, DB, purge_closed_sessions_older_than_days
 from handlers.user import User
 from handlers.session import Session
 from handlers.transaction import Transaction
 
 load_dotenv()
 SUPER_ADMIN = os.getenv("SUPER_ADMIN")  # username super admin
+PURGE_CLOSED_DAYS = int(os.getenv("PURGE_CLOSED_DAYS", "3"))
+PURGE_INTERVAL_SEC = int(os.getenv("PURGE_INTERVAL_SEC", "3600"))
+PURGE_START_DELAY_SEC = int(os.getenv("PURGE_START_DELAY_SEC", "120"))
+
+logger = logging.getLogger(__name__)
 
 # Global handlers so they can be reused for both slash commands and plain text commands
 user_handler = User()
@@ -23,6 +30,32 @@ def init():
             print(f"✅ Added Super Admin: {SUPER_ADMIN}")
         else:
             print(f"ℹ️ Super Admin {SUPER_ADMIN} already exists")
+
+
+async def _purge_closed_sessions_loop():
+    """Định kỳ xóa phiên đã đóng > PURGE_CLOSED_DAYS và transactions liên quan (chạy trong thread)."""
+    await asyncio.sleep(PURGE_START_DELAY_SEC)
+    while True:
+        try:
+            n_sess, n_tx = await asyncio.to_thread(
+                purge_closed_sessions_older_than_days,
+                PURGE_CLOSED_DAYS,
+            )
+            if n_sess or n_tx:
+                logger.info(
+                    "DB purge: removed %s closed session(s), %s transaction row(s) (>%s days)",
+                    n_sess,
+                    n_tx,
+                    PURGE_CLOSED_DAYS,
+                )
+        except Exception:
+            logger.exception("DB purge failed")
+        await asyncio.sleep(PURGE_INTERVAL_SEC)
+
+
+async def post_init(application):
+    asyncio.create_task(_purge_closed_sessions_loop())
+
 
 # ===================== TRANSACTION HANDLER (+ / -) =====================
 async def handle_transaction_message(update, context):
@@ -171,9 +204,18 @@ async def help(update, context):
 
 # ===================== MAIN =====================
 def main():
+    logging.basicConfig(
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        level=logging.INFO,
+    )
     init()
     token = os.getenv("TOKEN")
-    app = ApplicationBuilder().token(token).build()
+    app = (
+        ApplicationBuilder()
+        .token(token)
+        .post_init(post_init)
+        .build()
+    )
 
     # Help
     app.add_handler(CommandHandler("help", help))
