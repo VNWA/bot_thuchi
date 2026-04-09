@@ -1,3 +1,4 @@
+import json
 import psycopg2
 from psycopg2.extras import RealDictCursor
 from datetime import datetime, timedelta
@@ -40,10 +41,24 @@ def init_db():
             username VARCHAR(255) UNIQUE
         )
     """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS user_creators (
+            username VARCHAR(255) PRIMARY KEY,
+            created_by VARCHAR(255),
+            created_role VARCHAR(50),
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
 
     # === Admins ===
     cur.execute("""
         CREATE TABLE IF NOT EXISTS admins (
+            id SERIAL PRIMARY KEY,
+            username VARCHAR(255) UNIQUE
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS super_admins (
             id SERIAL PRIMARY KEY,
             username VARCHAR(255) UNIQUE
         )
@@ -131,6 +146,111 @@ def init_db():
     cur.execute('CREATE INDEX IF NOT EXISTS idx_transactions_session_created ON "transactions" ("session_id", "created_at")')
     cur.execute('CREATE INDEX IF NOT EXISTS idx_sessions_close_at ON "sessions" ("close_at") WHERE "close_at" IS NOT NULL')
 
+    # === Phiên ghi sổ nhóm (THU CHI đơn giản: +/-/u+/u-, tổng O(1)) ===
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ledger_sessions (
+            id SERIAL PRIMARY KEY,
+            chat_id BIGINT NOT NULL,
+            source_chat_title VARCHAR(255),
+            source_group_code VARCHAR(80),
+            ckv_percent DOUBLE PRECISION NOT NULL DEFAULT 0,
+            opened_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            closed_at TIMESTAMPTZ NULL,
+            opened_by_user_id INTEGER NULL REFERENCES users(id)
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ledger_totals (
+            session_id INTEGER PRIMARY KEY REFERENCES ledger_sessions(id) ON DELETE CASCADE,
+            total_plus DOUBLE PRECISION NOT NULL DEFAULT 0,
+            total_minus DOUBLE PRECISION NOT NULL DEFAULT 0,
+            total_u_plus DOUBLE PRECISION NOT NULL DEFAULT 0,
+            total_u_minus DOUBLE PRECISION NOT NULL DEFAULT 0,
+            entry_count INTEGER NOT NULL DEFAULT 0,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS ledger_entries (
+            id SERIAL PRIMARY KEY,
+            session_id INTEGER NOT NULL REFERENCES ledger_sessions(id) ON DELETE CASCADE,
+            user_id INTEGER NOT NULL REFERENCES users(id),
+            entry_type VARCHAR(10) NOT NULL CHECK (entry_type IN ('plus', 'minus', 'u_plus', 'u_minus')),
+            amount DOUBLE PRECISION NOT NULL CHECK (amount > 0),
+            raw_line TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+    cur.execute("""
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_ledger_one_open_session_per_chat
+        ON ledger_sessions (chat_id)
+        WHERE closed_at IS NULL
+    """)
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_sessions_closed_at ON ledger_sessions (closed_at) "
+        "WHERE closed_at IS NOT NULL"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_entries_session ON ledger_entries (session_id, created_at)"
+    )
+    cur.execute("ALTER TABLE ledger_sessions ADD COLUMN IF NOT EXISTS source_chat_title VARCHAR(255)")
+    cur.execute("ALTER TABLE ledger_sessions ADD COLUMN IF NOT EXISTS source_group_code VARCHAR(80)")
+    cur.execute("ALTER TABLE ledger_sessions ADD COLUMN IF NOT EXISTS ckv_percent DOUBLE PRECISION NOT NULL DEFAULT 0")
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ledger_summary_config (
+            source_chat_id BIGINT PRIMARY KEY,
+            source_group_code VARCHAR(80),
+            source_group_name VARCHAR(255),
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )
+        """
+    )
+    cur.execute("ALTER TABLE ledger_summary_config ADD COLUMN IF NOT EXISTS source_group_code VARCHAR(80)")
+    cur.execute("ALTER TABLE ledger_summary_config ADD COLUMN IF NOT EXISTS source_group_name VARCHAR(255)")
+    # Migration 2-bot: bỏ singleton nhóm tổng + phân loại nhóm cũ
+    cur.execute("ALTER TABLE ledger_summary_config DROP COLUMN IF EXISTS summary_chat_id")
+    cur.execute("ALTER TABLE ledger_summary_config DROP COLUMN IF EXISTS group_type")
+    cur.execute("DROP TABLE IF EXISTS ledger_summary_global")
+
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS ledger_tongket_history (
+            id SERIAL PRIMARY KEY,
+            day_ymd DATE NOT NULL,
+            period_key VARCHAR(255) NOT NULL DEFAULT '',
+            period_label VARCHAR(255) NOT NULL DEFAULT '',
+            period_from TIMESTAMPTZ NULL,
+            period_to TIMESTAMPTZ NULL,
+            summary_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            summary_chat_id BIGINT NOT NULL,
+            issued_by_user_id INTEGER NULL REFERENCES users(id),
+            issued_by_username VARCHAR(255),
+            note TEXT NOT NULL DEFAULT '',
+            totals_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            per_group_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            sessions_json JSONB NOT NULL DEFAULT '[]'::jsonb
+        )
+        """
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_tongket_day ON ledger_tongket_history (day_ymd DESC)"
+    )
+    cur.execute("ALTER TABLE ledger_tongket_history ADD COLUMN IF NOT EXISTS period_key VARCHAR(255) NOT NULL DEFAULT ''")
+    cur.execute("ALTER TABLE ledger_tongket_history ADD COLUMN IF NOT EXISTS period_label VARCHAR(255) NOT NULL DEFAULT ''")
+    cur.execute("ALTER TABLE ledger_tongket_history ADD COLUMN IF NOT EXISTS period_from TIMESTAMPTZ NULL")
+    cur.execute("ALTER TABLE ledger_tongket_history ADD COLUMN IF NOT EXISTS period_to TIMESTAMPTZ NULL")
+    cur.execute("UPDATE ledger_tongket_history SET period_key = ('day:' || day_ymd::text) WHERE period_key = ''")
+    cur.execute(
+        "DROP INDEX IF EXISTS ux_ledger_tongket_one_per_day"
+    )
+    cur.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_ledger_tongket_period_key ON ledger_tongket_history (period_key)"
+    )
+    cur.execute(
+        "CREATE INDEX IF NOT EXISTS idx_ledger_tongket_at ON ledger_tongket_history (summary_at DESC)"
+    )
+
     conn.commit()
     conn.close()
 
@@ -165,6 +285,884 @@ def purge_closed_sessions_older_than_days(days: int = 3):
     conn.commit()
     conn.close()
     return n_sess, n_tx
+
+
+def purge_closed_ledger_sessions_older_than_days(days: int = 7):
+    """
+    Xóa phiên sổ đã đóng quá `days` ngày (entries + totals CASCADE).
+    Trả về số phiên đã xóa.
+    """
+    conn = get_conn()
+    cur = conn.cursor()
+    cutoff = datetime.now() - timedelta(days=days)
+    cur.execute(
+        """
+        DELETE FROM ledger_sessions
+        WHERE closed_at IS NOT NULL AND closed_at < %s
+        """,
+        (cutoff,),
+    )
+    n = cur.rowcount
+    conn.commit()
+    conn.close()
+    return n
+
+
+_LEDGER_COL = {
+    "plus": "total_plus",
+    "minus": "total_minus",
+    "u_plus": "total_u_plus",
+    "u_minus": "total_u_minus",
+}
+
+
+def ledger_get_open_session_row(chat_id: int):
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT s.*, t.total_plus, t.total_minus, t.total_u_plus, t.total_u_minus, t.entry_count, t.updated_at
+            FROM ledger_sessions s
+            INNER JOIN ledger_totals t ON t.session_id = s.id
+            WHERE s.chat_id = %s AND s.closed_at IS NULL
+            LIMIT 1
+            """,
+            (chat_id,),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def ledger_open_session(
+    chat_id: int,
+    opened_by_user_id: int,
+    source_chat_title: str | None = None,
+    ckv_percent: float = 0.0,
+) -> int:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO ledger_sessions (chat_id, source_chat_title, source_group_code, ckv_percent, opened_by_user_id)
+            VALUES (
+                %s,
+                %s,
+                (SELECT source_group_code FROM ledger_summary_config WHERE source_chat_id = %s),
+                %s,
+                %s
+            )
+            RETURNING id
+            """,
+            (chat_id, source_chat_title, chat_id, ckv_percent, opened_by_user_id),
+        )
+        sid = cur.fetchone()[0]
+        cur.execute(
+            """
+            INSERT INTO ledger_totals (session_id) VALUES (%s)
+            """,
+            (sid,),
+        )
+        conn.commit()
+        return sid
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_close_session(chat_id: int) -> bool:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE ledger_sessions
+            SET closed_at = CURRENT_TIMESTAMP
+            WHERE chat_id = %s AND closed_at IS NULL
+            RETURNING id
+            """,
+            (chat_id,),
+        )
+        row = cur.fetchone()
+        conn.commit()
+        return row is not None
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_reopen_latest_closed_session(chat_id: int) -> dict | None:
+    conn = get_conn()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cur.execute(
+            "SELECT id FROM ledger_sessions WHERE chat_id = %s AND closed_at IS NULL LIMIT 1",
+            (chat_id,),
+        )
+        if cur.fetchone():
+            conn.rollback()
+            return None
+        cur.execute(
+            """
+            UPDATE ledger_sessions
+            SET closed_at = NULL
+            WHERE id = (
+                SELECT id FROM ledger_sessions
+                WHERE chat_id = %s AND closed_at IS NOT NULL
+                ORDER BY closed_at DESC
+                LIMIT 1
+            )
+            RETURNING id, chat_id, source_chat_title, ckv_percent, opened_at, closed_at
+            """,
+            (chat_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            conn.rollback()
+            return None
+        conn.commit()
+        return dict(row)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_set_ckv_for_open_session(chat_id: int, ckv_percent: float) -> bool:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            UPDATE ledger_sessions
+            SET ckv_percent = %s
+            WHERE chat_id = %s AND closed_at IS NULL
+            """,
+            (ckv_percent, chat_id),
+        )
+        ok = cur.rowcount > 0
+        conn.commit()
+        return ok
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_ensure_source_chat_meta(source_chat_id: int, source_group_name: str | None) -> None:
+    """
+    Ghi nhận tên/mã nhóm nguồn cho báo cáo tổng kết (không còn setnhom / nhóm tổng singleton).
+    Mã mặc định: {LEDGER_DEFAULT_GROUP_CODE_PREFIX}{chat_id}
+    """
+    prefix = (os.getenv("LEDGER_DEFAULT_GROUP_CODE_PREFIX") or "N").strip() or "N"
+    code = f"{prefix}{source_chat_id}"
+    name = (source_group_name or "").strip()[:255] or f"chat:{source_chat_id}"
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO ledger_summary_config (source_chat_id, source_group_name, source_group_code, updated_at)
+            VALUES (%s, %s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (source_chat_id) DO UPDATE SET
+                source_group_name = CASE
+                    WHEN BTRIM(EXCLUDED.source_group_name) <> ''
+                    THEN EXCLUDED.source_group_name
+                    ELSE ledger_summary_config.source_group_name
+                END,
+                source_group_code = COALESCE(
+                    NULLIF(BTRIM(ledger_summary_config.source_group_code), ''),
+                    EXCLUDED.source_group_code
+                ),
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (source_chat_id, name, code),
+        )
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_get_source_meta(source_chat_id: int) -> dict | None:
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT source_group_code, source_group_name
+            FROM ledger_summary_config
+            WHERE source_chat_id = %s
+            """,
+            (source_chat_id,),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+    finally:
+        conn.close()
+
+
+def ledger_get_group_config(source_chat_id: int) -> dict | None:
+    return ledger_get_source_meta(source_chat_id)
+
+
+def ledger_daily_global_summary(day_ymd: str, exclude_summary_chat_id: int | None):
+    """Tổng kết theo ngày (VN): mọi phiên đã đóng. exclude_summary_chat_id: None = không loại trừ chat nào."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.chat_id,
+                COALESCE(
+                    NULLIF(MAX(c.source_group_name), ''),
+                    NULLIF(MAX(s.source_chat_title), ''),
+                    ('chat:' || s.chat_id::text)
+                ) AS source_chat_title,
+                COALESCE(NULLIF(MAX(c.source_group_code), ''), NULLIF(MAX(s.source_group_code), ''), ('N' || s.chat_id::text)) AS source_group_code,
+                COUNT(*)::int AS sessions_count,
+                SUM(t.total_plus)::double precision AS total_plus,
+                SUM(t.total_minus)::double precision AS total_minus,
+                SUM(t.total_u_plus)::double precision AS total_u_plus,
+                SUM(t.total_u_minus)::double precision AS total_u_minus,
+                SUM(t.entry_count)::int AS entry_count,
+                SUM(t.total_plus * COALESCE(s.ckv_percent, 0) / 100.0)::double precision AS fee_received,
+                AVG(COALESCE(s.ckv_percent, 0))::double precision AS avg_ckv_percent
+            FROM ledger_sessions s
+            INNER JOIN ledger_totals t ON t.session_id = s.id
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE s.closed_at IS NOT NULL
+              AND (s.closed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = %s::date
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            GROUP BY s.chat_id
+            ORDER BY source_chat_title ASC
+            """,
+            (day_ymd, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        if not rows:
+            return rows, None
+        total = {
+            "total_plus": sum(float(r["total_plus"] or 0) for r in rows),
+            "total_minus": sum(float(r["total_minus"] or 0) for r in rows),
+            "total_u_plus": sum(float(r["total_u_plus"] or 0) for r in rows),
+            "total_u_minus": sum(float(r["total_u_minus"] or 0) for r in rows),
+            "entry_count": sum(int(r["entry_count"] or 0) for r in rows),
+            "fee_received": sum(float(r["fee_received"] or 0) for r in rows),
+        }
+        return rows, total
+    finally:
+        conn.close()
+
+
+def bank_daily_global_summary(day_ymd: str, exclude_summary_chat_id: int | None):
+    """Tổng kết theo ngày cho phiên ngân hàng (sessions)."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.chat_id,
+                COALESCE(NULLIF(MAX(c.source_group_name), ''), ('chat:' || s.chat_id::text)) AS source_chat_title,
+                COALESCE(NULLIF(MAX(c.source_group_code), ''), ('N' || s.chat_id::text)) AS source_group_code,
+                COUNT(*)::int AS sessions_count,
+                SUM(COALESCE(s.tong_vao, 0))::double precision AS total_plus,
+                SUM(COALESCE(s.tong_ra, 0))::double precision AS total_minus,
+                0::double precision AS total_u_plus,
+                0::double precision AS total_u_minus,
+                0::int AS entry_count,
+                SUM(COALESCE(s.tong_vao, 0) * COALESCE(s.chiet_khau_vao, 0) / 100.0)::double precision AS fee_received,
+                AVG(COALESCE(s.chiet_khau_vao, 0))::double precision AS avg_ckv_percent
+            FROM sessions s
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE s.close_at IS NOT NULL
+              AND (s.close_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = %s::date
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            GROUP BY s.chat_id
+            ORDER BY source_chat_title ASC
+            """,
+            (day_ymd, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        if not rows:
+            return rows, None
+        total = {
+            "total_plus": sum(float(r["total_plus"] or 0) for r in rows),
+            "total_minus": sum(float(r["total_minus"] or 0) for r in rows),
+            "total_u_plus": 0.0,
+            "total_u_minus": 0.0,
+            "entry_count": 0,
+            "fee_received": sum(float(r["fee_received"] or 0) for r in rows),
+        }
+        return rows, total
+    finally:
+        conn.close()
+
+
+def ledger_range_global_summary(from_ts: datetime, to_ts: datetime, exclude_summary_chat_id: int | None):
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.chat_id,
+                COALESCE(NULLIF(MAX(c.source_group_name), ''), NULLIF(MAX(s.source_chat_title), ''), ('chat:' || s.chat_id::text)) AS source_chat_title,
+                COALESCE(NULLIF(MAX(c.source_group_code), ''), NULLIF(MAX(s.source_group_code), ''), ('N' || s.chat_id::text)) AS source_group_code,
+                COUNT(*)::int AS sessions_count,
+                SUM(t.total_plus)::double precision AS total_plus,
+                SUM(t.total_minus)::double precision AS total_minus,
+                SUM(t.total_u_plus)::double precision AS total_u_plus,
+                SUM(t.total_u_minus)::double precision AS total_u_minus,
+                SUM(t.entry_count)::int AS entry_count,
+                SUM(t.total_plus * COALESCE(s.ckv_percent, 0) / 100.0)::double precision AS fee_received,
+                AVG(COALESCE(s.ckv_percent, 0))::double precision AS avg_ckv_percent
+            FROM ledger_sessions s
+            INNER JOIN ledger_totals t ON t.session_id = s.id
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE s.closed_at IS NOT NULL
+              AND s.closed_at >= %s
+              AND s.closed_at < %s
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            GROUP BY s.chat_id
+            ORDER BY source_chat_title ASC
+            """,
+            (from_ts, to_ts, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        if not rows:
+            return rows, None
+        total = {
+            "total_plus": sum(float(r["total_plus"] or 0) for r in rows),
+            "total_minus": sum(float(r["total_minus"] or 0) for r in rows),
+            "total_u_plus": sum(float(r["total_u_plus"] or 0) for r in rows),
+            "total_u_minus": sum(float(r["total_u_minus"] or 0) for r in rows),
+            "entry_count": sum(int(r["entry_count"] or 0) for r in rows),
+            "fee_received": sum(float(r["fee_received"] or 0) for r in rows),
+        }
+        return rows, total
+    finally:
+        conn.close()
+
+
+def bank_range_global_summary(from_ts: datetime, to_ts: datetime, exclude_summary_chat_id: int | None):
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.chat_id,
+                COALESCE(NULLIF(MAX(c.source_group_name), ''), ('chat:' || s.chat_id::text)) AS source_chat_title,
+                COALESCE(NULLIF(MAX(c.source_group_code), ''), ('N' || s.chat_id::text)) AS source_group_code,
+                COUNT(*)::int AS sessions_count,
+                SUM(COALESCE(s.tong_vao, 0))::double precision AS total_plus,
+                SUM(COALESCE(s.tong_ra, 0))::double precision AS total_minus,
+                0::double precision AS total_u_plus,
+                0::double precision AS total_u_minus,
+                0::int AS entry_count,
+                SUM(COALESCE(s.tong_vao, 0) * COALESCE(s.chiet_khau_vao, 0) / 100.0)::double precision AS fee_received,
+                AVG(COALESCE(s.chiet_khau_vao, 0))::double precision AS avg_ckv_percent
+            FROM sessions s
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE s.close_at IS NOT NULL
+              AND s.close_at >= %s
+              AND s.close_at < %s
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            GROUP BY s.chat_id
+            ORDER BY source_chat_title ASC
+            """,
+            (from_ts, to_ts, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        rows = [dict(r) for r in cur.fetchall()]
+        if not rows:
+            return rows, None
+        total = {
+            "total_plus": sum(float(r["total_plus"] or 0) for r in rows),
+            "total_minus": sum(float(r["total_minus"] or 0) for r in rows),
+            "total_u_plus": 0.0,
+            "total_u_minus": 0.0,
+            "entry_count": 0,
+            "fee_received": sum(float(r["fee_received"] or 0) for r in rows),
+        }
+        return rows, total
+    finally:
+        conn.close()
+
+
+def ledger_list_open_sessions_global(exclude_summary_chat_id: int | None) -> list[dict]:
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(s.source_group_code, ''), 'N' || s.chat_id::text) AS source_group_code,
+                COALESCE(NULLIF(s.source_chat_title, ''), 'chat:' || s.chat_id::text) AS source_chat_title,
+                s.ckv_percent,
+                s.opened_at
+            FROM ledger_sessions s
+            WHERE s.closed_at IS NULL
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            ORDER BY s.opened_at ASC
+            """,
+            (exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def ledger_sessions_today_global(exclude_summary_chat_id: int | None) -> list[dict]:
+    """Phiên có mở hoặc đóng trong ngày theo giờ VN (rút gọn)."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(s.source_group_code, ''), 'N' || s.chat_id::text) AS source_group_code,
+                COALESCE(NULLIF(s.source_chat_title, ''), 'chat:' || s.chat_id::text) AS source_chat_title,
+                s.closed_at IS NULL AS is_open,
+                s.ckv_percent,
+                t.total_plus AS doanh_thu_chua_ck,
+                (t.total_plus * (100.0 - COALESCE(s.ckv_percent, 0)) / 100.0) AS doanh_thu_sau_ck,
+                s.opened_at,
+                s.closed_at
+            FROM ledger_sessions s
+            LEFT JOIN ledger_totals t ON t.session_id = s.id
+            WHERE (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+              AND (
+                (s.opened_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date =
+                  (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+                OR (
+                  s.closed_at IS NOT NULL
+                  AND (s.closed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date =
+                    (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+                )
+              )
+            ORDER BY s.opened_at DESC
+            LIMIT 80
+            """,
+            (exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def bank_sessions_today_global(exclude_summary_chat_id: int | None) -> list[dict]:
+    """Phiên ngân hàng (sessions) mở/đóng trong ngày theo giờ VN."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(MAX(c.source_group_name), ''), ('chat:' || s.chat_id::text)) AS source_chat_title,
+                s.close_at IS NULL AS is_open,
+                COALESCE(s.chiet_khau_vao, 0) AS ckv_percent,
+                COALESCE(s.tong_vao, 0) AS doanh_thu_chua_ck,
+                (COALESCE(s.tong_vao, 0) * (100.0 - COALESCE(s.chiet_khau_vao, 0)) / 100.0) AS doanh_thu_sau_ck,
+                s.created_at AS opened_at,
+                s.close_at AS closed_at
+            FROM sessions s
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+              AND (
+                (s.created_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date =
+                  (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+                OR (
+                  s.close_at IS NOT NULL
+                  AND (s.close_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date =
+                    (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Ho_Chi_Minh')::date
+                )
+              )
+            GROUP BY s.id
+            ORDER BY s.created_at DESC
+            LIMIT 120
+            """,
+            (exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def ledger_sessions_closed_on_day_detail(day_ymd: str, exclude_summary_chat_id: int | None) -> list[dict]:
+    """Các phiên đã đóng trong ngày (theo closed_at giờ VN), kèm tổng."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(s.source_group_code, ''), 'N' || s.chat_id::text) AS source_group_code,
+                COALESCE(NULLIF(s.source_chat_title, ''), 'chat:' || s.chat_id::text) AS source_chat_title,
+                s.ckv_percent,
+                s.opened_at,
+                s.closed_at,
+                t.total_plus,
+                t.total_minus,
+                t.total_u_plus,
+                t.total_u_minus,
+                t.entry_count
+            FROM ledger_sessions s
+            INNER JOIN ledger_totals t ON t.session_id = s.id
+            WHERE s.closed_at IS NOT NULL
+              AND (s.closed_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = %s::date
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            ORDER BY s.closed_at ASC
+            """,
+            (day_ymd, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def bank_sessions_closed_on_day_detail(day_ymd: str, exclude_summary_chat_id: int | None) -> list[dict]:
+    """Chi tiết phiên ngân hàng đã đóng trong ngày (theo close_at giờ VN)."""
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(MAX(c.source_group_code), ''), ('N' || s.chat_id::text)) AS source_group_code,
+                COALESCE(NULLIF(MAX(c.source_group_name), ''), ('chat:' || s.chat_id::text)) AS source_chat_title,
+                COALESCE(s.chiet_khau_vao, 0) AS ckv_percent,
+                s.created_at AS opened_at,
+                s.close_at AS closed_at,
+                COALESCE(s.tong_vao, 0) AS total_plus,
+                COALESCE(s.tong_ra, 0) AS total_minus,
+                0::double precision AS total_u_plus,
+                0::double precision AS total_u_minus,
+                0::int AS entry_count
+            FROM sessions s
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE s.close_at IS NOT NULL
+              AND (s.close_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date = %s::date
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            GROUP BY s.id
+            ORDER BY s.close_at ASC
+            """,
+            (day_ymd, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def ledger_sessions_closed_in_range_detail(from_ts: datetime, to_ts: datetime, exclude_summary_chat_id: int | None) -> list[dict]:
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(s.source_group_code, ''), 'N' || s.chat_id::text) AS source_group_code,
+                COALESCE(NULLIF(s.source_chat_title, ''), 'chat:' || s.chat_id::text) AS source_chat_title,
+                s.ckv_percent,
+                s.opened_at,
+                s.closed_at,
+                t.total_plus,
+                t.total_minus,
+                t.total_u_plus,
+                t.total_u_minus,
+                t.entry_count
+            FROM ledger_sessions s
+            INNER JOIN ledger_totals t ON t.session_id = s.id
+            WHERE s.closed_at IS NOT NULL
+              AND s.closed_at >= %s
+              AND s.closed_at < %s
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            ORDER BY s.closed_at ASC
+            """,
+            (from_ts, to_ts, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def bank_sessions_closed_in_range_detail(from_ts: datetime, to_ts: datetime, exclude_summary_chat_id: int | None) -> list[dict]:
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT
+                s.id AS session_id,
+                s.chat_id,
+                COALESCE(NULLIF(MAX(c.source_group_code), ''), ('N' || s.chat_id::text)) AS source_group_code,
+                COALESCE(NULLIF(MAX(c.source_group_name), ''), ('chat:' || s.chat_id::text)) AS source_chat_title,
+                COALESCE(s.chiet_khau_vao, 0) AS ckv_percent,
+                s.created_at AS opened_at,
+                s.close_at AS closed_at,
+                COALESCE(s.tong_vao, 0) AS total_plus,
+                COALESCE(s.tong_ra, 0) AS total_minus,
+                0::double precision AS total_u_plus,
+                0::double precision AS total_u_minus,
+                0::int AS entry_count
+            FROM sessions s
+            LEFT JOIN ledger_summary_config c ON c.source_chat_id = s.chat_id
+            WHERE s.close_at IS NOT NULL
+              AND s.close_at >= %s
+              AND s.close_at < %s
+              AND (%s::bigint IS NULL OR s.chat_id IS DISTINCT FROM %s::bigint)
+            GROUP BY s.id
+            ORDER BY s.close_at ASC
+            """,
+            (from_ts, to_ts, exclude_summary_chat_id, exclude_summary_chat_id),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def ledger_insert_tongket_history(
+    day_ymd: str,
+    period_key: str,
+    period_label: str,
+    period_from: datetime | None,
+    period_to: datetime | None,
+    summary_chat_id: int,
+    issued_by_user_id: int | None,
+    issued_by_username: str | None,
+    note: str,
+    totals: dict,
+    per_group: list,
+    sessions: list,
+) -> int:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            """
+            INSERT INTO ledger_tongket_history (
+                day_ymd, period_key, period_label, period_from, period_to,
+                summary_chat_id, issued_by_user_id, issued_by_username,
+                note, totals_json, per_group_json, sessions_json
+            )
+            VALUES (
+                %s::date, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s::jsonb, %s::jsonb, %s::jsonb
+            )
+            ON CONFLICT (period_key)
+            DO UPDATE SET
+                summary_at = CURRENT_TIMESTAMP,
+                day_ymd = EXCLUDED.day_ymd,
+                period_label = EXCLUDED.period_label,
+                period_from = EXCLUDED.period_from,
+                period_to = EXCLUDED.period_to,
+                summary_chat_id = EXCLUDED.summary_chat_id,
+                issued_by_user_id = EXCLUDED.issued_by_user_id,
+                issued_by_username = EXCLUDED.issued_by_username,
+                note = EXCLUDED.note,
+                totals_json = EXCLUDED.totals_json,
+                per_group_json = EXCLUDED.per_group_json,
+                sessions_json = EXCLUDED.sessions_json
+            RETURNING id
+            """,
+            (
+                day_ymd,
+                period_key,
+                period_label,
+                period_from,
+                period_to,
+                summary_chat_id,
+                issued_by_user_id,
+                issued_by_username,
+                note,
+                json.dumps(totals, ensure_ascii=False, default=str),
+                json.dumps(per_group, ensure_ascii=False, default=str),
+                json.dumps(sessions, ensure_ascii=False, default=str),
+            ),
+        )
+        hid = cur.fetchone()[0]
+        conn.commit()
+        return int(hid)
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_update_tongket_history_note(history_id: int, note: str) -> bool:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute(
+            "UPDATE ledger_tongket_history SET note = %s WHERE id = %s RETURNING id",
+            (note, int(history_id)),
+        )
+        row = cur.fetchone()
+        conn.commit()
+        return row is not None
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_tongket_history_list(limit: int = 12) -> list[dict]:
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, day_ymd, summary_at, summary_chat_id,
+                   period_key, period_label, period_from, period_to,
+                   issued_by_user_id, issued_by_username, note, totals_json
+            FROM ledger_tongket_history
+            ORDER BY summary_at DESC
+            LIMIT %s
+            """,
+            (max(1, min(limit, 50)),),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def ledger_tongket_history_page(limit: int = 8, offset: int = 0) -> list[dict]:
+    conn = get_conn()
+    try:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """
+            SELECT id, day_ymd, summary_at, summary_chat_id,
+                   period_key, period_label, period_from, period_to,
+                   issued_by_user_id, issued_by_username, note, totals_json
+            FROM ledger_tongket_history
+            ORDER BY summary_at DESC
+            LIMIT %s OFFSET %s
+            """,
+            (max(1, min(limit, 50)), max(0, int(offset))),
+        )
+        return [dict(r) for r in cur.fetchall()]
+    finally:
+        conn.close()
+
+
+def ledger_delete_tongket_history_by_id(history_id: int) -> bool:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM ledger_tongket_history WHERE id = %s RETURNING id", (history_id,))
+        row = cur.fetchone()
+        conn.commit()
+        return row is not None
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_delete_session_by_id(session_id: int) -> bool:
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("DELETE FROM ledger_sessions WHERE id = %s RETURNING id", (session_id,))
+        row = cur.fetchone()
+        conn.commit()
+        return row is not None
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def ledger_apply_entries_atomic(chat_id: int, user_id: int, items: list[tuple[str, str, float]]):
+    """
+    Một transaction: mỗi phần tử (entry_type, raw_line, amount).
+    entry_type ∈ plus, minus, u_plus, u_minus; amount > 0.
+    Trả về (session_id, totals_dict) hoặc (None, None) nếu không có phiên mở.
+    """
+    if not items:
+        return None, None
+    for typ, _raw, amt in items:
+        if typ not in _LEDGER_COL or amt <= 0:
+            raise ValueError("invalid entry")
+
+    conn = get_conn()
+    cur = conn.cursor(cursor_factory=RealDictCursor)
+    try:
+        cur.execute(
+            "SELECT id FROM ledger_sessions WHERE chat_id = %s AND closed_at IS NULL FOR UPDATE",
+            (chat_id,),
+        )
+        row = cur.fetchone()
+        if not row:
+            conn.rollback()
+            return None, None
+        sid = row["id"]
+
+        for typ, raw_line, amt in items:
+            cur.execute(
+                """
+                INSERT INTO ledger_entries (session_id, user_id, entry_type, amount, raw_line)
+                VALUES (%s, %s, %s, %s, %s)
+                """,
+                (sid, user_id, typ, amt, raw_line),
+            )
+            col = _LEDGER_COL[typ]
+            cur.execute(
+                f"""
+                UPDATE ledger_totals
+                SET "{col}" = "{col}" + %s,
+                    entry_count = entry_count + 1,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE session_id = %s
+                """,
+                (amt, sid),
+            )
+
+        cur.execute(
+            """
+            SELECT total_plus, total_minus, total_u_plus, total_u_minus, entry_count
+            FROM ledger_totals WHERE session_id = %s
+            """,
+            (sid,),
+        )
+        totals = dict(cur.fetchone())
+        conn.commit()
+        return sid, totals
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def fetch_usernames_by_ids(user_ids):
@@ -277,7 +1275,8 @@ def compute_session_totals(session_id):
 
         doanh_thu_usdt = tong_vao_usdt_vnd - tong_ra_usdt_vnd
         u_da_thanh_toan = usdt_ra
-        con_lai_u = doanh_thu_usdt - u_da_thanh_toan + usdt_vao
+        # Còn lại (U): chỉ u+ / u- trực tiếp — không gộp chênh VND (dù tổng vào > ra hay phần chênh âm).
+        con_lai_u = usdt_vao - usdt_ra
         doanh_thu_vnd_chua_ti_gia = real_tong_vao - tong_ra_sau_ckr
 
         ti_raw = row["ti_gia"]

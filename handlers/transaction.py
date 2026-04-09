@@ -90,14 +90,12 @@ class Transaction:
         tong_vao = totals["tong_vao"]
         tong_ra = totals["tong_ra"]
         tong_vao_usdt = totals.get("tong_vao_usdt_vnd", totals.get("tong_vao_usdt", 0))
-        tong_ra_usdt = totals.get("tong_ra_usdt_vnd", totals.get("tong_ra_usdt", 0))
-
         # Format chiết khấu để hiển thị đẹp
         def format_chiet_khau(ck):
             if ck % 1 == 0:
                 return f"{ck:.0f}%"
             else:
-                return f"{ck:.2f}%".rstrip('0').rstrip('.') + "%"
+                return f"{ck:.2f}".rstrip('0').rstrip('.') + "%"
         ckv_str = format_chiet_khau(ckv)
         ckr_str = format_chiet_khau(ckr)
 

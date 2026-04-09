@@ -19,6 +19,13 @@ def is_super_admin(username: str) -> bool:
     return DB.table("admins").where("username", username).exists()
 
 
+def is_env_super_admin(username: str | None) -> bool:
+    """Chỉ khớp SUPER_ADMIN trong .env (dùng cho nhóm tổng / cấu hình nhạy cảm)."""
+    if not username or not SUPER_ADMIN:
+        return False
+    return username.lower() == SUPER_ADMIN.lower()
+
+
 def auth(username: str) -> bool:
     if not username:
         return False

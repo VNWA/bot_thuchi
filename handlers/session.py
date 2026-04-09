@@ -11,13 +11,19 @@ load_dotenv()
 
 MESSAGE_START = os.getenv("MESSAGE_START")
 
-# Giới hạn dòng giao dịch hiển thị (tránh tin nhắn/Telegram quá dài và N+1 query).
-TX_DISPLAY_AFTER_TRADE = int(os.getenv("TX_DISPLAY_AFTER_TRADE", "55"))
+# Giới hạn dòng giao dịch hiển thị (tránh tin nhắn quá dài).
+TX_DISPLAY_AFTER_TRADE = int(os.getenv("TX_DISPLAY_AFTER_TRADE", "3"))
 TX_DISPLAY_DATA = int(os.getenv("TX_DISPLAY_DATA", "120"))
 TX_DISPLAY_CLOSE = int(os.getenv("TX_DISPLAY_CLOSE", "280"))
 
 
 class Session:
+    @staticmethod
+    def _fmt_percent(v: float) -> str:
+        if float(v).is_integer():
+            return f"{v:.0f}%"
+        return f"{v:.2f}".rstrip("0").rstrip(".") + "%"
+
     @staticmethod
     def _get_or_create_user_for_session(username: str):
         db_user = DB.table("users").where("username", username).first()
@@ -70,11 +76,11 @@ class Session:
             "- Gõ `ckr 10` để đặt chiết khấu ra 10%\n"
             "- Gõ `tigia 23000` để đặt tỉ giá 23,000 VND/USDT\n"
             "- Gõ `+1000` / `-500` để ghi giao dịch VND\n"
-            "- Gõ `u+10` / `u-3.5` để ghi USDT trực tiếp (không tính vào doanh thu VND; xem dòng U+ / U đã thanh toán / Còn lại)\n"
+            "- Gõ `u+10` / `u-3.5` để ghi USDT trực tiếp (xem U+ / u−; *Còn lại*: nếu tổng vào < tổng chi thì VND sau CK, không thì quy U)\n"
             "- Gõ `data` để xem tổng kết tạm thời\n"
             "- Gõ `close` để đóng phiên\n\n"
-            "👉 Có thể dùng cả `/start`, `/ckv`, `/ckr`, `/tigia`, `/data`, `/close` hoặc không có dấu `/` đều được.\n"
-            "ℹ️ Gõ `help` để xem đầy đủ danh sách lệnh.",
+            "👉 Dùng lệnh có dấu `/`: `/start`, `/ckv`, `/ckr`, `/tigia`, `/data`, `/close`.\n"
+            "ℹ️ Gõ `/lenh` để xem đầy đủ danh sách lệnh.",
             parse_mode="Markdown"
         )
 
@@ -86,18 +92,24 @@ class Session:
 
     @staticmethod
     def format_revenue_block(totals):
-        """Doanh thu chỉ từ VND; u+/u- tách; còn lại = doanh thu − u- + u+."""
+        """Nếu tổng vào − tổng chi (VND thô) < 0 → còn lại hiện VND (sau CK); ngược lại → quy U."""
         if not totals:
             return ""
-        dt_u = totals.get("doanh_thu_usdt", 0)
-        uv = totals.get("usdt_vao", 0)
-        ur = totals.get("usdt_ra", 0)
-        cl = totals.get("con_lai_u", dt_u - ur + uv)
+        uv = float(totals.get("usdt_vao") or 0)
+        ur = float(totals.get("usdt_ra") or 0)
+        net_vnd = float(totals.get("doanh_thu_vnd_chua_ti_gia") or 0)
+        raw_vnd = float(totals.get("tong_vao") or 0) - float(totals.get("tong_ra") or 0)
+        ch_u = uv - ur
+        if raw_vnd < 0:
+            con_line = f"➡️ Còn lại (VND, sau CK): {Session._format_vnd(net_vnd)}"
+        else:
+            dt_u = float(totals.get("doanh_thu_usdt") or 0)
+            con_line = f"➡️ Còn lại (quy U, sau CK): {dt_u:,.2f} U"
         return (
-            f"📊 Doanh thu (từ VND): {dt_u:,.2f} USDT\n"
             f"💵 U+ trực tiếp: {uv:,.2f} U\n"
             f"💸 U đã thanh toán (u-): {ur:,.2f} U\n"
-            f"➡️ Còn lại: {cl:,.2f} U"
+            f"{con_line}\n"
+            f"➡️ Chênh u (u+ − u−): {ch_u:,.2f} U"
         )
 
     # ================= Xem thông tin phiên =================
@@ -115,6 +127,7 @@ class Session:
             return await update.message.reply_text("⚠️ Không tìm thấy phiên nào đang mở trong nhóm này.")
 
         totals = await self.calc(session['id'])
+        tv_u = totals.get("tong_vao_usdt_vnd", totals.get("tong_vao_usdt", 0)) if totals else 0
         session = DB.table("sessions").where("id", session["id"]).first()
         info_message = self._format_session_info(session, db_user['username'], totals)
         await update.message.reply_text(info_message)
@@ -145,8 +158,6 @@ class Session:
 
         totals = await self.calc(session['id'])
         tv_u = totals.get("tong_vao_usdt_vnd", totals.get("tong_vao_usdt", 0)) if totals else 0
-        tr_u = totals.get("tong_ra_usdt_vnd", totals.get("tong_ra_usdt", 0)) if totals else 0
-
         ti_gia = (totals or {}).get("ti_gia") or session.get("ti_gia", 1) or 1
         if ti_gia == 0:
             ti_gia = 1
@@ -220,7 +231,7 @@ class Session:
         if suffix == "%":
             # For percentage, show decimal if needed (e.g., 3.5% or 10%)
             if value_type == "float" and value % 1 != 0:
-                display_value = f"{value:.2f}%".rstrip('0').rstrip('.') + "%"
+                display_value = f"{value:.2f}".rstrip('0').rstrip('.') + "%"
             else:
                 display_value = f"{value:.0f}%"
         else:
@@ -247,25 +258,30 @@ class Session:
         ckv = session.get('chiet_khau_vao', session.get('chiet_khau', 0))
         ckr = session.get('chiet_khau_ra', 0)
         if totals:
-            tong_vao_usdt = totals.get("tong_vao_usdt_vnd", totals.get("tong_vao_usdt", 0))
-            tong_ra_usdt = totals.get("tong_ra_usdt_vnd", totals.get("tong_ra_usdt", 0))
             ti_gia = totals.get("ti_gia") or ti_gia
             if ti_gia == 0:
                 ti_gia = 1
             ckv = totals.get("chiet_khau_vao", ckv)
             ckr = totals.get("chiet_khau_ra", ckr)
         else:
-            real_tong_vao = session['tong_vao'] * (100 - ckv) / 100
-            tong_vao_usdt = real_tong_vao / ti_gia if ti_gia != 0 else 0
-            tong_ra_sau_ckr = session['tong_ra'] * (100 + ckr) / 100
-            tong_ra_usdt = tong_ra_sau_ckr / ti_gia if ti_gia != 0 else 0
-            dt_fallback = tong_vao_usdt - tong_ra_usdt
+            real_tong_vao = session["tong_vao"] * (100 - ckv) / 100
+            tong_ra_sau_ckr = session["tong_ra"] * (100 + ckr) / 100
+            dt_fallback = session["tong_vao"] - real_tong_vao
+            net_vnd_fb = real_tong_vao - tong_ra_sau_ckr
+            tg = float(ti_gia) if ti_gia else 1.0
+            if tg == 0:
+                tg = 1.0
             totals = {
-                "doanh_thu_usdt": dt_fallback,
-                "doanh_thu_vnd": dt_fallback * ti_gia,
-                "usdt_vao": 0,
-                "usdt_ra": 0,
-                "con_lai_u": dt_fallback,
+                "tong_vao": session["tong_vao"],
+                "tong_ra": session["tong_ra"],
+                "real_tong_vao": real_tong_vao,
+                "chiet_khau_vao": ckv,
+                "chiet_khau_ra": ckr,
+                "doanh_thu_vnd": dt_fallback,
+                "doanh_thu_vnd_chua_ti_gia": net_vnd_fb,
+                "doanh_thu_usdt": net_vnd_fb / tg,
+                "usdt_vao": 0.0,
+                "usdt_ra": 0.0,
             }
 
         transactions_list, _, _ = self._format_transactions_list(
@@ -282,7 +298,6 @@ class Session:
             f"🕒 Thời gian tạo: {session.get('created_at', '—')}\n\n"
             f"{transactions_list}\n\n"
             f"💱 Tỉ giá hiện tại: {ti_gia:,} VND/USDT | CKV: {self._format_chiet_khau(ckv)} | CKR: {self._format_chiet_khau(ckr)}\n"
-            f"💰 Tổng vào VND → U: {self._format_vnd(tw)} ({tong_vao_usdt:,.2f} U)\n"
             f"💸 Tổng chi (VND): {self._format_vnd(tr)}\n"
             f"{self.format_revenue_block(totals)}"
         )
@@ -299,7 +314,7 @@ class Session:
         if chiet_khau % 1 == 0:
             return f"{chiet_khau:.0f}%"
         else:
-            return f"{chiet_khau:.2f}%".rstrip('0').rstrip('.') + "%"
+            return f"{chiet_khau:.2f}".rstrip('0').rstrip('.') + "%"
 
     # ================= Hàm format danh sách giao dịch =================
     @staticmethod
@@ -356,7 +371,7 @@ class Session:
                     ckv_tx = trans.get("chiet_khau_vao")
                     if ckv_tx is None:
                         ckv_tx = ckv
-                    ckv_pct = f"{ckv_tx:.0f}%" if float(ckv_tx).is_integer() else f"{ckv_tx:.2f}%".rstrip("0").rstrip(".") + "%"
+                    ckv_pct = f"{ckv_tx:.0f}%" if float(ckv_tx).is_integer() else f"{ckv_tx:.2f}".rstrip("0").rstrip(".") + "%"
                     net_amount = amount * (100 - ckv_tx) / 100
                     usdt_amount = net_amount / rate if rate != 0 else 0
                     transaction_lines.append(f"{time_str}  ({amount_str} - {ckv_pct}) / {rate:,}={usdt_amount:.2f}U @{username}")
@@ -368,7 +383,7 @@ class Session:
                     ckr_tx = trans.get("chiet_khau_ra")
                     if ckr_tx is None:
                         ckr_tx = ckr
-                    ckr_str = f"{ckr_tx:.0f}%" if float(ckr_tx).is_integer() else f"{ckr_tx:.2f}%".rstrip("0").rstrip(".") + "%"
+                    ckr_str = f"{ckr_tx:.0f}%" if float(ckr_tx).is_integer() else f"{ckr_tx:.2f}".rstrip("0").rstrip(".") + "%"
                     gross_amount = amount * (100 + ckr_tx) / 100
                     gross_amount_str = f"{gross_amount:,.0f}" if float(gross_amount).is_integer() else f"{gross_amount:,.2f}".rstrip("0").rstrip(".")
                     transaction_lines.append(f"{time_str}  -({amount_str} + {ckr_str}) = {gross_amount_str} VND @{username}")
